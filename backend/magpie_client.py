@@ -305,7 +305,9 @@ async def _post_mcp_jsonrpc(
                         continue
                     try:
                         parsed = json.loads(data_str)
-                        if isinstance(parsed, dict):
+                        if isinstance(parsed, dict) and (
+                            "result" in parsed or "error" in parsed
+                        ):
                             return parsed
                     except json.JSONDecodeError:
                         continue
@@ -581,7 +583,7 @@ async def forget_magpie_memory(
 
 
 _MEMORY_LINE_RE = re.compile(
-    r"^\[(m_[a-zA-Z0-9_-]+)\]\s+([^,]+),\s*([^,]+),(?:(?:\s*#[^\s,]+)+,)?\s*([^:]+):\s*(.+)$"
+    r"^\[(m_[a-zA-Z0-9_-]+)\]\s+([^,]+),\s*([^,]+),(?:(?:\s*#[^\s,]+)+,)?\s*(\S+?):\s+(.+)$"
 )
 
 
