@@ -265,19 +265,55 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
         )
 
     memory_context = ""
+    muse_memory_context = ""
     if magpie_memory_on:
-        profile_mem, pref_mem, query_mem = await asyncio.gather(
-            magpie_client.search_magpie_memory(
-                query="", kind="profile", limit=8, base_url=base_url, api_key=api_key
-            ),
-            magpie_client.search_magpie_memory(
-                query="", kind="preference", limit=5, base_url=base_url, api_key=api_key
-            ),
-            magpie_client.search_magpie_memory(
-                query=user_text, limit=5, base_url=base_url, api_key=api_key
-            ),
+        profile_mem, pref_mem, query_mem, muse_recent_mem, muse_query_mem = (
+            await asyncio.gather(
+                magpie_client.search_magpie_memory(
+                    query="",
+                    kind="profile",
+                    limit=8,
+                    scope="global",
+                    base_url=base_url,
+                    api_key=api_key,
+                ),
+                magpie_client.search_magpie_memory(
+                    query="",
+                    kind="preference",
+                    limit=5,
+                    scope="global",
+                    base_url=base_url,
+                    api_key=api_key,
+                ),
+                magpie_client.search_magpie_memory(
+                    query=user_text,
+                    limit=5,
+                    scope="global",
+                    base_url=base_url,
+                    api_key=api_key,
+                ),
+                magpie_client.search_magpie_memory(
+                    query="",
+                    limit=8,
+                    scope="project",
+                    project=magpie_client.MUSE_MEMORY_PROJECT,
+                    tags=[magpie_client.MUSE_MEMORY_TAG],
+                    base_url=base_url,
+                    api_key=api_key,
+                ),
+                magpie_client.search_magpie_memory(
+                    query=user_text,
+                    limit=5,
+                    scope="project",
+                    project=magpie_client.MUSE_MEMORY_PROJECT,
+                    tags=[magpie_client.MUSE_MEMORY_TAG],
+                    base_url=base_url,
+                    api_key=api_key,
+                ),
+            )
         )
         memory_context = _merge_memory_blocks(profile_mem, pref_mem, query_mem)
+        muse_memory_context = _merge_memory_blocks(muse_recent_mem, muse_query_mem)
 
     mcp_status_text = (
         f"已开放 {len(mcp_tools)} 个 Magpie MCP 工具（可直接调用记忆检索/保存、历史 Agent 会话搜索与读取、联网搜索、图片/音频工具等）"
@@ -300,8 +336,12 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
         system_parts.append(persona_prompt)
     if items_context:
         system_parts.append(items_context)
+    if muse_memory_context:
+        system_parts.append(
+            f"来自 Muse 专属记忆库（#muse-only）：\n{muse_memory_context}"
+        )
     if memory_context:
-        system_parts.append(f"来自 Magpie 跨工具记忆的已知用户背景与偏好：\n{memory_context}")
+        system_parts.append(f"来自用户 Magpie 全局记忆：\n{memory_context}")
 
     recent_history = db.list_messages(limit=24)
     chat_messages: list[dict[str, str]] = [
@@ -455,6 +495,90 @@ async def get_models() -> dict[str, Any]:
     api_key = settings.get("magpie_api_key", "")
     models = await magpie_client.list_models(base_url, api_key)
     return {"models": models, "base_url": base_url}
+
+
+@app.get("/api/memories")
+async def get_memories() -> dict[str, Any]:
+    settings = db.get_all_settings()
+    base_url = magpie_client.resolve_base_url(settings.get("magpie_base_url", ""))
+    api_key = settings.get("magpie_api_key", "")
+    muse_raw, global_raw = await asyncio.gather(
+        magpie_client.search_magpie_memory(
+            query="",
+            limit=25,
+            scope="project",
+            project=magpie_client.MUSE_MEMORY_PROJECT,
+            tags=[magpie_client.MUSE_MEMORY_TAG],
+            base_url=base_url,
+            api_key=api_key,
+        ),
+        magpie_client.search_magpie_memory(
+            query="",
+            limit=25,
+            scope="global",
+            base_url=base_url,
+            api_key=api_key,
+        ),
+    )
+    muse_entries = magpie_client.parse_memory_entries(muse_raw)
+    global_entries = [
+        entry
+        for entry in magpie_client.parse_memory_entries(global_raw)
+        if magpie_client.MUSE_MEMORY_TAG not in entry.get("tags", [])
+    ]
+    return {
+        "muse_memories": muse_entries,
+        "global_memories": global_entries,
+    }
+
+
+@app.post("/api/memories/promote")
+async def promote_memory(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="text is required")
+    kind = str(payload.get("kind") or "fact").strip()
+    raw_tags = payload.get("tags") or []
+    clean_tags = [
+        str(t).strip()
+        for t in raw_tags
+        if str(t).strip() and str(t).strip() != magpie_client.MUSE_MEMORY_TAG
+    ]
+    settings = db.get_all_settings()
+    base_url = magpie_client.resolve_base_url(settings.get("magpie_base_url", ""))
+    api_key = settings.get("magpie_api_key", "")
+
+    saved = await magpie_client.save_magpie_memory(
+        text=text,
+        kind=kind,
+        tags=clean_tags or None,
+        scope="global",
+        why="由用户在 Local Muse 中一键同步至全局 Magpie 记忆",
+        base_url=base_url,
+        api_key=api_key,
+    )
+    if not saved:
+        raise HTTPException(status_code=502, detail="Failed to save to Magpie global memory")
+
+    old_id = str(payload.get("id") or "").strip()
+    if old_id:
+        await magpie_client.forget_magpie_memory(
+            old_id, base_url=base_url, api_key=api_key
+        )
+    return {"ok": True}
+
+
+@app.delete("/api/memories/{memory_id}")
+async def delete_memory(memory_id: str) -> dict[str, Any]:
+    settings = db.get_all_settings()
+    base_url = magpie_client.resolve_base_url(settings.get("magpie_base_url", ""))
+    api_key = settings.get("magpie_api_key", "")
+    ok = await magpie_client.forget_magpie_memory(
+        memory_id, base_url=base_url, api_key=api_key
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Memory not found or Magpie unavailable")
+    return {"ok": True}
 
 
 @app.get("/api/mcp/tools")

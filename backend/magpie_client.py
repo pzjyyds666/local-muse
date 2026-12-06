@@ -16,6 +16,8 @@ import httpx
 
 DEFAULT_MAGPIE_URL = "http://127.0.0.1:3425/v1"
 MAGPIE_BIN = "/Applications/magpie.app/Contents/MacOS/magpie"
+MUSE_MEMORY_PROJECT = "local-muse-companion"
+MUSE_MEMORY_TAG = "muse-only"
 _CLI_TIMEOUT_SECONDS = 5.0
 
 
@@ -491,6 +493,8 @@ async def search_magpie_memory(
     limit: int = 5,
     kind: str | None = None,
     scope: str = "all",
+    project: str | None = None,
+    tags: list[str] | None = None,
     base_url: str = "",
     api_key: str = "",
 ) -> str:
@@ -504,6 +508,12 @@ async def search_magpie_memory(
         arguments["query"] = clean_query
     if kind and kind.strip():
         arguments["kind"] = kind.strip()
+    if project and project.strip():
+        arguments["project"] = project.strip()
+    if tags:
+        clean_tags = [t.strip() for t in tags if t and t.strip()]
+        if clean_tags:
+            arguments["tags"] = clean_tags
 
     result = await _call_magpie_memory_mcp(
         "memory_search",
@@ -521,6 +531,8 @@ async def save_magpie_memory(
     kind: str = "fact",
     tags: list[str] | None = None,
     scope: str = "global",
+    project: str | None = None,
+    why: str | None = None,
     base_url: str = "",
     api_key: str = "",
 ) -> bool:
@@ -533,6 +545,10 @@ async def save_magpie_memory(
         "kind": kind or "fact",
         "scope": scope or "global",
     }
+    if project and project.strip():
+        arguments["project"] = project.strip()
+    if why and why.strip():
+        arguments["why"] = why.strip()
     if tags:
         clean_tags = [t.strip() for t in tags if t and t.strip()]
         if clean_tags:
@@ -544,6 +560,61 @@ async def save_magpie_memory(
         api_key=api_key,
     )
     return result is not None
+
+
+async def forget_magpie_memory(
+    memory_id: str,
+    base_url: str = "",
+    api_key: str = "",
+) -> bool:
+    """Forget/archive a Magpie Memory entry by its ID."""
+    clean_id = (memory_id or "").strip()
+    if not clean_id:
+        return False
+    result = await _call_magpie_memory_mcp(
+        "memory_forget",
+        {"id": clean_id},
+        base_url=base_url,
+        api_key=api_key,
+    )
+    return result is not None
+
+
+_MEMORY_LINE_RE = re.compile(
+    r"^\[(m_[a-zA-Z0-9_-]+)\]\s+([^,]+),\s*([^,]+),(?:(?:\s*#[^\s,]+)+,)?\s*([^:]+):\s*(.+)$"
+)
+
+
+def parse_memory_entries(raw_text: str) -> list[dict]:
+    """Parse Magpie memory_search output lines into structured dicts for UI."""
+    entries: list[dict] = []
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("(looked in:"):
+            continue
+        m = _MEMORY_LINE_RE.match(line)
+        if not m:
+            continue
+        mem_id, kind, scope_label, timestamp, rest = m.groups()
+        tags = re.findall(r"#([^\s,]+)", line.split(timestamp, 1)[0])
+        text = rest.strip()
+        why = ""
+        why_idx = text.rfind(" (why: ")
+        if why_idx != -1 and text.endswith(")"):
+            why = text[why_idx + 7 : -1].strip()
+            text = text[:why_idx].strip()
+        entries.append(
+            {
+                "id": mem_id,
+                "kind": kind.strip(),
+                "scope_label": scope_label.strip(),
+                "tags": tags,
+                "timestamp": timestamp.strip(),
+                "text": text,
+                "why": why,
+            }
+        )
+    return entries
 
 
 class _DuckDuckGoParser(HTMLParser):

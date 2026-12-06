@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import {
+  ArrowUpRight,
   Check,
   Clock,
   Globe,
@@ -13,13 +14,21 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { HeartbeatLog, ItemStatus, ItemType, MuseItem } from "@/lib/types";
+import type {
+  HeartbeatLog,
+  ItemStatus,
+  ItemType,
+  MagpieMemoryEntry,
+  MuseItem,
+} from "@/lib/types";
 
-type SidebarTab = ItemType | "heartbeat_logs";
+type SidebarTab = ItemType | "memories" | "heartbeat_logs";
 
 interface SidebarProps {
   items: MuseItem[];
   logs: HeartbeatLog[];
+  museMemories: MagpieMemoryEntry[];
+  globalMemories: MagpieMemoryEntry[];
   todayCount: number;
   dailyLimit: number;
   onUpdateItem: (
@@ -28,6 +37,9 @@ interface SidebarProps {
   ) => Promise<void>;
   onDeleteItem: (itemId: number) => Promise<void>;
   onRefreshLogs: () => Promise<void>;
+  onRefreshMemories: () => Promise<void>;
+  onPromoteMemory: (entry: MagpieMemoryEntry) => Promise<void>;
+  onForgetMemory: (memoryId: string) => Promise<void>;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -36,7 +48,8 @@ const TABS: { key: SidebarTab; label: string }[] = [
   { key: "followup", label: "跟进点" },
   { key: "goal", label: "目标" },
   { key: "interest", label: "兴趣" },
-  { key: "heartbeat_logs", label: "巡检日志" },
+  { key: "memories", label: "记忆" },
+  { key: "heartbeat_logs", label: "巡检" },
 ];
 
 const STATUS_META: Record<
@@ -85,23 +98,30 @@ function formatShortTime(iso: string | null): string {
 export default function Sidebar({
   items,
   logs,
+  museMemories,
+  globalMemories,
   todayCount,
   dailyLimit,
   onUpdateItem,
   onDeleteItem,
   onRefreshLogs,
+  onRefreshMemories,
+  onPromoteMemory,
+  onForgetMemory,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
   const [activeTab, setActiveTab] = useState<SidebarTab>("followup");
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [busyMemId, setBusyMemId] = useState<string | null>(null);
   const [refreshingLogs, setRefreshingLogs] = useState(false);
+  const [refreshingMemories, setRefreshingMemories] = useState(false);
 
   const countActiveByType = (type: ItemType) =>
     items.filter((i) => i.type === type && i.status === "active").length;
 
   const filteredItems =
-    activeTab === "heartbeat_logs"
+    activeTab === "heartbeat_logs" || activeTab === "memories"
       ? []
       : items.filter((item) => item.type === activeTab);
 
@@ -110,6 +130,9 @@ export default function Sidebar({
     if (tab === "heartbeat_logs") {
       setRefreshingLogs(true);
       onRefreshLogs().finally(() => setRefreshingLogs(false));
+    } else if (tab === "memories") {
+      setRefreshingMemories(true);
+      onRefreshMemories().finally(() => setRefreshingMemories(false));
     }
   };
 
@@ -158,11 +181,15 @@ export default function Sidebar({
       </div>
 
       {/* Tabs */}
-      <div className="grid grid-cols-4 gap-1 border-b border-[#E8E1D6] bg-[#EFE9DF]/60 p-1.5">
+      <div className="grid grid-cols-5 gap-1 border-b border-[#E8E1D6] bg-[#EFE9DF]/60 p-1.5">
         {TABS.map((tab) => {
           const isActive = activeTab === tab.key;
           const count =
-            tab.key === "heartbeat_logs" ? null : countActiveByType(tab.key);
+            tab.key === "heartbeat_logs"
+              ? null
+              : tab.key === "memories"
+                ? museMemories.length
+                : countActiveByType(tab.key);
           return (
             <button
               key={tab.key}
@@ -193,7 +220,156 @@ export default function Sidebar({
 
       {/* Body */}
       <div className="flex-1 overflow-y-auto p-3.5">
-        {activeTab === "heartbeat_logs" ? (
+        {activeTab === "memories" ? (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between rounded-xl border border-[#E8E1D6] bg-white px-3.5 py-2.5 text-xs">
+              <span className="text-[#6A635B]">
+                Muse 私有{" "}
+                <strong className="font-semibold text-[#24201C]">
+                  {museMemories.length}
+                </strong>{" "}
+                · 全局{" "}
+                <strong className="font-semibold text-[#24201C]">
+                  {globalMemories.length}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setRefreshingMemories(true);
+                  onRefreshMemories().finally(() =>
+                    setRefreshingMemories(false)
+                  );
+                }}
+                className="inline-flex items-center gap-1 text-[#6A635B] hover:text-[#24201C]"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${refreshingMemories ? "animate-spin" : ""}`}
+                />
+                <span>刷新</span>
+              </button>
+            </div>
+
+            {/* Section A: Muse-only Memories */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[11px] font-semibold tracking-wide text-[#B4533C]">
+                  Muse 专属记忆（#muse-only）
+                </span>
+              </div>
+              {museMemories.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[#DDD4C7] bg-white/60 p-4 text-center text-xs leading-relaxed text-[#8B8379]">
+                  暂无专属私有记忆。对话后 Muse 会自动把陪伴细节与临时状态记在这里。
+                </div>
+              ) : (
+                museMemories.map((mem) => {
+                  const isBusy = busyMemId === mem.id;
+                  return (
+                    <div
+                      key={mem.id}
+                      className="rounded-xl border border-[#E8E1D6] bg-white p-3 shadow-2xs"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <span className="rounded-full border border-[#F0D5CE] bg-[#FDF3F0] px-2 py-0.5 text-[10px] font-medium text-[#B4533C]">
+                          {mem.kind} · #muse-only
+                        </span>
+                        <span className="text-[10px] text-[#9A9288]">
+                          {mem.timestamp.slice(0, 16).replace("T", " ")}
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed text-[#24201C]">
+                        {mem.text}
+                      </p>
+                      <div className="mt-2 flex items-center justify-end gap-1.5 border-t border-[#F4EFE7] pt-2">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            setBusyMemId(mem.id);
+                            try {
+                              await onPromoteMemory(mem);
+                            } finally {
+                              setBusyMemId(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[#3D6B59] transition hover:bg-[#EFF6F3] disabled:opacity-50"
+                        >
+                          <ArrowUpRight className="h-3 w-3" />
+                          <span>同步到全局</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            setBusyMemId(mem.id);
+                            try {
+                              await onForgetMemory(mem.id);
+                            } finally {
+                              setBusyMemId(null);
+                            }
+                          }}
+                          title="遗忘"
+                          className="rounded-md p-1 text-[#9A9288] transition hover:bg-[#FDF3F0] hover:text-[#B4533C] disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Section B: Global Magpie Memories */}
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[11px] font-semibold tracking-wide text-[#3D6B59]">
+                  全局 Magpie 记忆（跨工具共享）
+                </span>
+              </div>
+              {globalMemories.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[#DDD4C7] bg-white/60 p-4 text-center text-xs leading-relaxed text-[#8B8379]">
+                  暂未读取到全局记忆（请确认 Magpie 已启动）。
+                </div>
+              ) : (
+                globalMemories.map((mem) => {
+                  const isBusy = busyMemId === mem.id;
+                  return (
+                    <div
+                      key={mem.id}
+                      className="rounded-xl border border-[#E8E1D6] bg-white/85 p-3 shadow-2xs"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <span className="rounded-full border border-[#C7DFD4] bg-[#EFF6F3] px-2 py-0.5 text-[10px] font-medium text-[#3D6B59]">
+                          {mem.kind} · global
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            setBusyMemId(mem.id);
+                            try {
+                              await onForgetMemory(mem.id);
+                            } finally {
+                              setBusyMemId(null);
+                            }
+                          }}
+                          title="遗忘"
+                          className="rounded-md p-1 text-[#9A9288] transition hover:bg-[#FDF3F0] hover:text-[#B4533C] disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <p className="text-xs leading-relaxed text-[#24201C]">
+                        {mem.text}
+                      </p>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        ) : activeTab === "heartbeat_logs" ? (
           <div className="space-y-3">
             <div className="flex items-center justify-between rounded-xl border border-[#E8E1D6] bg-white px-3.5 py-2.5 text-xs">
               <span className="text-[#6A635B]">

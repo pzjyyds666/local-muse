@@ -79,6 +79,21 @@ export interface HeartbeatRunResponse {
   proactive_message: Message | null;
 }
 
+export interface MagpieMemoryEntry {
+  id: string;
+  kind: string;
+  scope_label: string;
+  tags: string[];
+  timestamp: string;
+  text: string;
+  why: string;
+}
+
+export interface MemoriesResponse {
+  muse_memories: MagpieMemoryEntry[];
+  global_memories: MagpieMemoryEntry[];
+}
+
 export type ChatStreamEvent =
   | { type: "user_message"; message: Message }
   | { type: "delta"; content: string }

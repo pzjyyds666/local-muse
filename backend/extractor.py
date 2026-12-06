@@ -22,7 +22,9 @@ _SYSTEM_PROMPT = """你是本地个人陪伴助手的后台记忆与意图提取
    - "done": 仅当用户明确表示某个已有事项已完成、取消或不再需要跟进时使用，title 需匹配已有事项的 title。
 4. needs_search: 如果该事项可以通过联网搜索获取最新动态、攻略或有用信息来主动帮助用户，设为 1，否则设为 0。
 5. next_check_hours: 建议下次主动跟进的小时数（整数，如 24、72，或 null 表示按常规节奏/暂不指定）。
-6. memories: 仅提取适合长期记忆的用户事实（"fact"）或偏好（"preference"），每条简明扼要（一两句话）；没有则为空列表 []。
+6. memories: 仅提取适合记忆的长期/中期信息，没有则为空列表 []。每条记忆必须由你判断归属 target：
+   - "global": 跨工具通用、长期稳定的用户事实/偏好/规则/重要项目决策（例如职业背景、设备环境、编码/交互偏好、重要长期项目事实等），回填给用户的所有 AI 工具共用。
+   - "muse_only": 仅属于 Muse 个人陪伴关系的内容（例如用户当下的情绪状态、随口倾诉、临时念头、只与日常陪伴节奏有关的对话默契），不污染全局记忆。
 
 请严格输出合法 JSON，不要包含 Markdown 代码块之外的多余文字，格式如下：
 {
@@ -38,7 +40,8 @@ _SYSTEM_PROMPT = """你是本地个人陪伴助手的后台记忆与意图提取
   ],
   "memories": [
     {
-      "text": "用户偏好/事实描述",
+      "target": "muse_only",
+      "text": "记忆内容",
       "kind": "fact",
       "tags": ["标签"]
     }
@@ -173,20 +176,41 @@ async def extract_from_turn(user_message: str, assistant_message: str) -> None:
                     if not text:
                         continue
                     kind = str(mem.get("kind") or "fact").strip().lower()
-                    if kind not in ("fact", "preference"):
+                    if kind not in ("fact", "preference", "profile", "rule", "episode"):
                         kind = "fact"
+                    target = str(mem.get("target") or "muse_only").strip().lower()
                     raw_tags = mem.get("tags")
                     tags = (
                         [str(t).strip() for t in raw_tags if str(t).strip()]
                         if isinstance(raw_tags, list)
-                        else None
+                        else []
                     )
-                    await magpie_client.save_magpie_memory(
-                        text=text,
-                        kind=kind,
-                        tags=tags or None,
-                        base_url=base_url,
-                        api_key=api_key,
-                    )
+                    if target == "global":
+                        clean_tags = [
+                            t for t in tags if t != magpie_client.MUSE_MEMORY_TAG
+                        ]
+                        await magpie_client.save_magpie_memory(
+                            text=text,
+                            kind=kind,
+                            tags=clean_tags or None,
+                            scope="global",
+                            why="Local Muse 自动识别为跨工具通用记忆并回填全局",
+                            base_url=base_url,
+                            api_key=api_key,
+                        )
+                    else:
+                        muse_tags = list(
+                            dict.fromkeys([magpie_client.MUSE_MEMORY_TAG, *tags])
+                        )
+                        await magpie_client.save_magpie_memory(
+                            text=text,
+                            kind=kind,
+                            tags=muse_tags,
+                            scope="project",
+                            project=magpie_client.MUSE_MEMORY_PROJECT,
+                            why="Local Muse 专属陪伴记忆（仅留私有库）",
+                            base_url=base_url,
+                            api_key=api_key,
+                        )
     except Exception as exc:
         logger.warning("extract_from_turn failed safely: %s", exc)

@@ -4,6 +4,8 @@ import type {
   HeartbeatLogsResponse,
   HeartbeatRunResponse,
   ItemStatus,
+  MagpieMemoryEntry,
+  MemoriesResponse,
   Message,
   ModelsResponse,
   MuseItem,
@@ -127,6 +129,28 @@ export async function sendTestNotification(): Promise<{ ok: boolean }> {
   return requestJson<{ ok: boolean }>("/api/notify/test", {
     method: "POST",
   });
+}
+
+export async function fetchMemories(): Promise<MemoriesResponse> {
+  return requestJson<MemoriesResponse>("/api/memories");
+}
+
+export async function promoteMemory(
+  entry: Pick<MagpieMemoryEntry, "id" | "text" | "kind" | "tags">
+): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>("/api/memories/promote", {
+    method: "POST",
+    body: JSON.stringify(entry),
+  });
+}
+
+export async function forgetMemory(
+  memoryId: string
+): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(
+    `/api/memories/${encodeURIComponent(memoryId)}`,
+    { method: "DELETE" }
+  );
 }
 
 export async function streamChat(

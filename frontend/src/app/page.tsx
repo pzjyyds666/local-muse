@@ -11,10 +11,13 @@ import {
   fetchHealth,
   fetchHeartbeatLogs,
   fetchItems,
+  fetchMemories,
   fetchMessagesWithStatus,
   fetchModels,
   fetchSettings,
+  forgetMemory,
   patchItem,
+  promoteMemory,
   runHeartbeat,
   saveSettings,
   sendTestNotification,
@@ -23,6 +26,7 @@ import {
 import type {
   HeartbeatLog,
   ItemStatus,
+  MagpieMemoryEntry,
   Message,
   MuseItem,
   MuseSettings,
@@ -48,6 +52,8 @@ export default function HomePage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [items, setItems] = useState<MuseItem[]>([]);
   const [logs, setLogs] = useState<HeartbeatLog[]>([]);
+  const [museMemories, setMuseMemories] = useState<MagpieMemoryEntry[]>([]);
+  const [globalMemories, setGlobalMemories] = useState<MagpieMemoryEntry[]>([]);
   const [todayCount, setTodayCount] = useState(0);
   const [dailyLimit, setDailyLimit] = useState(10);
 
@@ -113,6 +119,16 @@ export default function HomePage() {
     }
   }, []);
 
+  const refreshMemories = useCallback(async () => {
+    try {
+      const data = await fetchMemories();
+      setMuseMemories(data.muse_memories || []);
+      setGlobalMemories(data.global_memories || []);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const refreshModels = useCallback(async (): Promise<string[]> => {
     const res = await fetchModels();
     const list = res.models || [];
@@ -128,15 +144,23 @@ export default function HomePage() {
   useEffect(() => {
     let active = true;
     const loadAll = async () => {
-      const [healthRes, settingsRes, msgsRes, itemsRes, logsRes, modelsRes] =
-        await Promise.allSettled([
-          fetchHealth(),
-          fetchSettings(),
-          fetchMessagesWithStatus(200),
-          fetchItems(),
-          fetchHeartbeatLogs(20),
-          fetchModels(),
-        ]);
+      const [
+        healthRes,
+        settingsRes,
+        msgsRes,
+        itemsRes,
+        logsRes,
+        modelsRes,
+        memoriesRes,
+      ] = await Promise.allSettled([
+        fetchHealth(),
+        fetchSettings(),
+        fetchMessagesWithStatus(200),
+        fetchItems(),
+        fetchHeartbeatLogs(20),
+        fetchModels(),
+        fetchMemories(),
+      ]);
 
       if (!active) return;
 
@@ -173,6 +197,10 @@ export default function HomePage() {
         if (modelsRes.value.base_url) {
           setResolvedMagpieUrl(modelsRes.value.base_url);
         }
+      }
+      if (memoriesRes.status === "fulfilled") {
+        setMuseMemories(memoriesRes.value.muse_memories || []);
+        setGlobalMemories(memoriesRes.value.global_memories || []);
       }
     };
 
@@ -282,6 +310,7 @@ export default function HomePage() {
             fetchItems()
               .then(setItems)
               .catch(() => {});
+            refreshMemories();
           }, 5000);
           timersRef.current.push(t1, t2);
         } else if (event.type === "error") {
@@ -371,6 +400,26 @@ export default function HomePage() {
     return Boolean(res.ok);
   };
 
+  const handlePromoteMemory = async (entry: MagpieMemoryEntry) => {
+    try {
+      await promoteMemory(entry);
+      await refreshMemories();
+      showToast("已同步到 Magpie 全局记忆");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "同步记忆失败", "error");
+    }
+  };
+
+  const handleForgetMemory = async (memoryId: string) => {
+    try {
+      await forgetMemory(memoryId);
+      await refreshMemories();
+      showToast("已遗忘该条记忆");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "删除记忆失败", "error");
+    }
+  };
+
   return (
     <main className="relative flex h-screen w-screen overflow-hidden bg-[#FAF8F5]">
       <HistorySidebar
@@ -406,11 +455,16 @@ export default function HomePage() {
       <Sidebar
         items={items}
         logs={logs}
+        museMemories={museMemories}
+        globalMemories={globalMemories}
         todayCount={todayCount}
         dailyLimit={dailyLimit}
         onUpdateItem={handleUpdateItem}
         onDeleteItem={handleDeleteItem}
         onRefreshLogs={refreshLogs}
+        onRefreshMemories={refreshMemories}
+        onPromoteMemory={handlePromoteMemory}
+        onForgetMemory={handleForgetMemory}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
