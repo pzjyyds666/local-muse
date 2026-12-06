@@ -94,6 +94,7 @@ def init_db() -> None:
                 role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
                 content TEXT NOT NULL,
                 kind TEXT DEFAULT 'chat' CHECK (kind IN ('chat', 'proactive')),
+                archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
 
@@ -125,6 +126,14 @@ def init_db() -> None:
             );
             """
         )
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "archived" not in cols:
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+            )
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -186,14 +195,15 @@ def add_message(role: str, content: str, kind: str = "chat") -> dict:
         return dict(row)
 
 
-def list_messages(limit: int = 100) -> list[dict]:
+def list_messages(limit: int = 100, include_archived: bool = False) -> list[dict]:
     """Return up to `limit` most recent messages in chronological order."""
     safe_limit = max(1, int(limit))
+    where_clause = "" if include_archived else "WHERE archived = 0"
     with _get_connection() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT * FROM (
-                SELECT * FROM messages ORDER BY id DESC LIMIT ?
+                SELECT * FROM messages {where_clause} ORDER BY id DESC LIMIT ?
             ) ORDER BY id ASC
             """,
             (safe_limit,),
@@ -202,9 +212,9 @@ def list_messages(limit: int = 100) -> list[dict]:
 
 
 def clear_messages() -> None:
-    """Delete all messages from conversation history."""
+    """Archive current messages instead of deleting them, starting a fresh screen."""
     with _get_connection() as conn:
-        conn.execute("DELETE FROM messages")
+        conn.execute("UPDATE messages SET archived = 1 WHERE archived = 0")
 
 
 def list_items(item_type: str | None = None, status: str | None = None) -> list[dict]:

@@ -305,9 +305,9 @@ export default function HomePage() {
     try {
       await clearMessages();
       setMessages([]);
-      showToast("对话已清空");
+      showToast("已归档旧对话，开始新对话");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "清空对话失败", "error");
+      showToast(err instanceof Error ? err.message : "新开对话失败", "error");
     }
   };
 

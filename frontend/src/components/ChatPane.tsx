@@ -220,6 +220,7 @@ export default function ChatPane({
             type="button"
             onClick={handleClearClick}
             disabled={isClearing || messages.length === 0}
+            title="将当前对话归档保留在数据库，并开启新对话"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
               confirmClear
                 ? "border-[#D9826C] bg-[#FDF3F0] text-[#B4533C]"
@@ -227,7 +228,7 @@ export default function ChatPane({
             }`}
           >
             <Trash2 className="h-3.5 w-3.5" />
-            <span>{confirmClear ? "确认清空？" : "清空对话"}</span>
+            <span>{confirmClear ? "确认归档？" : "新开对话"}</span>
           </button>
 
           <button
