@@ -251,6 +251,69 @@ def _resolve_mcp_memory_url(base_url: str = "") -> str:
     return f"{resolved}/mcp/magpie/memory"
 
 
+def resolve_mcp_hub_url(base_url: str = "", configured_endpoint: str = "") -> str:
+    """Resolve the Magpie MCP Hub JSON-RPC endpoint URL."""
+    ep = (configured_endpoint or "").strip()
+    if ep.startswith("http://") or ep.startswith("https://"):
+        return ep.rstrip("/")
+    resolved = resolve_base_url(base_url).rstrip("/")
+    if resolved.endswith("/v1"):
+        resolved = resolved[:-3]
+    if not ep:
+        ep = "/mcp/magpie/hub/antigravity"
+    if not ep.startswith("/"):
+        ep = f"/{ep}"
+    return f"{resolved}{ep}"
+
+
+async def _post_mcp_jsonrpc(
+    url: str,
+    method: str,
+    params: dict | None = None,
+    api_key: str = "",
+    timeout: float = _CLI_TIMEOUT_SECONDS,
+) -> dict | None:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    key = (api_key or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
+    body: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params or {},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, headers=headers, json=body)
+            if resp.status_code >= 400:
+                return None
+            content_type = resp.headers.get("content-type", "").lower()
+            if "text/event-stream" in content_type:
+                for raw_line in resp.text.splitlines():
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        parsed = json.loads(data_str)
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except json.JSONDecodeError:
+                        continue
+                return None
+            parsed = resp.json()
+            return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 def _extract_mcp_text(payload: dict) -> str | None:
     if not isinstance(payload, dict) or payload.get("error"):
         return None
@@ -277,48 +340,150 @@ async def _call_magpie_memory_mcp(
 ) -> str | None:
     """Invoke a Magpie Memory MCP tool over HTTP JSON-RPC 2.0."""
     url = _resolve_mcp_memory_url(base_url)
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
-    key = (api_key or "").strip()
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-
-    body = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments,
-        },
-    }
-    try:
-        async with httpx.AsyncClient(timeout=_CLI_TIMEOUT_SECONDS) as client:
-            resp = await client.post(url, headers=headers, json=body)
-            if resp.status_code >= 400:
-                return None
-            content_type = resp.headers.get("content-type", "").lower()
-            if "text/event-stream" in content_type:
-                for raw_line in resp.text.splitlines():
-                    line = raw_line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if not data_str or data_str == "[DONE]":
-                        continue
-                    try:
-                        parsed = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    extracted = _extract_mcp_text(parsed)
-                    if extracted is not None:
-                        return extracted
-                return None
-            return _extract_mcp_text(resp.json())
-    except Exception:
+    payload = await _post_mcp_jsonrpc(
+        url=url,
+        method="tools/call",
+        params={"name": tool_name, "arguments": arguments},
+        api_key=api_key,
+        timeout=_CLI_TIMEOUT_SECONDS,
+    )
+    if payload is None:
         return None
+    return _extract_mcp_text(payload)
+
+
+def _sanitize_tool_schema(schema: object) -> dict:
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    cleaned = dict(schema)
+    if "type" not in cleaned:
+        cleaned["type"] = "object"
+    if cleaned.get("type") == "object" and "properties" not in cleaned:
+        cleaned["properties"] = {}
+    return cleaned
+
+
+async def list_mcp_tools(
+    base_url: str = "",
+    api_key: str = "",
+    mcp_endpoint: str = "",
+) -> list[dict]:
+    """Fetch Magpie Hub MCP tools formatted as OpenAI function-calling tools."""
+    url = resolve_mcp_hub_url(base_url, mcp_endpoint)
+    payload = await _post_mcp_jsonrpc(
+        url=url,
+        method="tools/list",
+        params={},
+        api_key=api_key,
+        timeout=5.0,
+    )
+    if not isinstance(payload, dict) or payload.get("error"):
+        return []
+    raw_tools = (payload.get("result") or {}).get("tools")
+    if not isinstance(raw_tools, list):
+        return []
+
+    openai_tools: list[dict] = []
+    for tool in raw_tools:
+        if not isinstance(tool, dict):
+            continue
+        name = str(tool.get("name") or "").strip()
+        if not name or name == "run_code":
+            continue
+        desc = str(tool.get("description") or "").strip()
+        if len(desc) > 512:
+            desc = desc[:509] + "..."
+        params = _sanitize_tool_schema(tool.get("inputSchema"))
+        openai_tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": params,
+                },
+            }
+        )
+    return openai_tools
+
+
+async def call_mcp_tool(
+    tool_name: str,
+    arguments: dict | None = None,
+    base_url: str = "",
+    api_key: str = "",
+    mcp_endpoint: str = "",
+    max_chars: int = 12000,
+) -> str:
+    """Execute a tool on Magpie MCP Hub and return concise text output."""
+    url = resolve_mcp_hub_url(base_url, mcp_endpoint)
+    payload = await _post_mcp_jsonrpc(
+        url=url,
+        method="tools/call",
+        params={"name": tool_name, "arguments": arguments or {}},
+        api_key=api_key,
+        timeout=30.0,
+    )
+    if payload is None:
+        return f"Tool '{tool_name}' failed: Magpie MCP endpoint unreachable or timed out."
+    if payload.get("error"):
+        return f"Tool '{tool_name}' error: {payload['error']}"
+    result = payload.get("result")
+    if isinstance(result, dict):
+        content = result.get("content")
+        texts: list[str] = []
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict):
+                    txt = item.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        texts.append(txt.strip())
+                    elif item.get("type") and item.get("data"):
+                        texts.append(f"[{item.get('type')} data returned]")
+        output = "\n".join(texts).strip()
+        if not output:
+            output = json.dumps(result, ensure_ascii=False)
+        if len(output) > max_chars:
+            output = output[:max_chars] + "\n...(truncated)"
+        return output
+    return json.dumps(payload, ensure_ascii=False)[:max_chars]
+
+
+async def complete_with_tools(
+    messages: list[dict],
+    tools: list[dict],
+    model: str,
+    base_url: str,
+    api_key: str = "",
+) -> dict:
+    """Non-streaming completion supporting OpenAI tool_calls."""
+    resolved = resolve_base_url(base_url)
+    url = f"{resolved}/chat/completions"
+    payload = {
+        "model": model,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+        "stream": False,
+    }
+    timeout = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(url, headers=_build_headers(api_key), json=payload)
+        if resp.status_code >= 400:
+            body = resp.text.strip()
+            raise RuntimeError(f"Magpie HTTP {resp.status_code}: {body[:300]}")
+        data = resp.json()
+
+    choices = data.get("choices") or []
+    if not choices:
+        return {"content": "", "tool_calls": []}
+    msg = choices[0].get("message") or {}
+    content = msg.get("content") or ""
+    tool_calls = msg.get("tool_calls") or []
+    return {
+        "content": content if isinstance(content, str) else "",
+        "tool_calls": tool_calls if isinstance(tool_calls, list) else [],
+    }
 
 
 async def search_magpie_memory(
@@ -484,10 +649,25 @@ async def _fetch_ddg_results(query: str, max_results: int) -> list[dict[str, str
 
 
 async def web_search(query: str, max_results: int = 4) -> str:
-    """Search the web via Magpie search tool if available, else DuckDuckGo HTML/Lite."""
+    """Search the web via Magpie MCP search tool if available, else DuckDuckGo HTML/Lite."""
     clean_query = (query or "").strip()
     if not clean_query:
         return ""
+
+    try:
+        mcp_res = await call_mcp_tool(
+            "minimax__web_search",
+            {"query": clean_query},
+            max_chars=4000,
+        )
+        if (
+            mcp_res
+            and not mcp_res.startswith("Tool 'minimax__web_search' failed:")
+            and not mcp_res.startswith("Tool 'minimax__web_search' error:")
+        ):
+            return mcp_res
+    except Exception:
+        pass
 
     limit = max(1, int(max_results))
     try:

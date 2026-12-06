@@ -40,6 +40,8 @@ const DEFAULT_SETTINGS: MuseSettings = {
   heartbeat_daily_limit: "10",
   notifications_enabled: "true",
   magpie_memory_enabled: "true",
+  magpie_mcp_enabled: "true",
+  magpie_mcp_endpoint: "/mcp/magpie/hub/antigravity",
 };
 
 export default function HomePage() {

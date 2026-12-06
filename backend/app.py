@@ -116,25 +116,96 @@ async def get_messages(limit: int = Query(default=100, ge=1, le=500)) -> dict[st
 
 async def _run_chat_generation(
     run: dict[str, Any],
-    chat_messages: list[dict[str, str]],
+    chat_messages: list[dict[str, Any]],
     chat_model: str,
     base_url: str,
     api_key: str,
     user_text: str,
+    mcp_tools: list[dict[str, Any]] | None = None,
+    mcp_endpoint: str = "",
 ) -> None:
     global _ACTIVE_RUN
     cond: asyncio.Condition = run["cond"]
     try:
-        async for delta in magpie_client.stream_chat(
-            messages=chat_messages,
-            model=chat_model,
-            base_url=base_url,
-            api_key=api_key,
-        ):
-            if delta:
-                async with cond:
-                    run["chunks"].append(delta)
-                    cond.notify_all()
+        working_messages: list[dict[str, Any]] = list(chat_messages)
+        use_stream_fallback = True
+
+        if mcp_tools:
+            try:
+                for _round in range(4):
+                    resp = await magpie_client.complete_with_tools(
+                        messages=working_messages,
+                        tools=mcp_tools,
+                        model=chat_model,
+                        base_url=base_url,
+                        api_key=api_key,
+                    )
+                    tool_calls = resp.get("tool_calls") or []
+                    content = (resp.get("content") or "").strip()
+
+                    if not tool_calls:
+                        if content:
+                            async with cond:
+                                run["chunks"].append(content)
+                                cond.notify_all()
+                            use_stream_fallback = False
+                        break
+
+                    working_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": content or None,
+                            "tool_calls": tool_calls,
+                        }
+                    )
+
+                    async def _exec_tc(tc: dict[str, Any]) -> dict[str, Any]:
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        raw_args = fn.get("arguments") or "{}"
+                        try:
+                            args = (
+                                json.loads(raw_args)
+                                if isinstance(raw_args, str)
+                                else dict(raw_args)
+                            )
+                        except Exception:
+                            args = {}
+                        output = await magpie_client.call_mcp_tool(
+                            tool_name=t_name,
+                            arguments=args,
+                            base_url=base_url,
+                            api_key=api_key,
+                            mcp_endpoint=mcp_endpoint,
+                        )
+                        return {
+                            "role": "tool",
+                            "tool_call_id": str(tc.get("id") or t_name),
+                            "content": output,
+                        }
+
+                    tool_results = await asyncio.gather(
+                        *(_exec_tc(tc) for tc in tool_calls)
+                    )
+                    working_messages.extend(tool_results)
+            except Exception as tool_exc:
+                logger.info(
+                    "Tool-calling loop skipped/fallback to stream_chat: %s",
+                    tool_exc,
+                )
+                use_stream_fallback = True
+
+        if use_stream_fallback:
+            async for delta in magpie_client.stream_chat(
+                messages=working_messages,
+                model=chat_model,
+                base_url=base_url,
+                api_key=api_key,
+            ):
+                if delta:
+                    async with cond:
+                        run["chunks"].append(delta)
+                        cond.notify_all()
 
         assistant_text = "".join(run["chunks"]).strip()
         if not assistant_text:
@@ -184,6 +255,15 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
 
     items_context = _format_items_context(db.list_items(status="active"))
     magpie_memory_on = settings.get("magpie_memory_enabled", "true") == "true"
+    magpie_mcp_on = settings.get("magpie_mcp_enabled", "true") == "true"
+    mcp_endpoint = settings.get("magpie_mcp_endpoint", "/mcp/magpie/hub/antigravity")
+
+    mcp_tools: list[dict[str, Any]] = []
+    if magpie_mcp_on:
+        mcp_tools = await magpie_client.list_mcp_tools(
+            base_url=base_url, api_key=api_key, mcp_endpoint=mcp_endpoint
+        )
+
     memory_context = ""
     if magpie_memory_on:
         profile_mem, pref_mem, query_mem = await asyncio.gather(
@@ -199,13 +279,20 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
         )
         memory_context = _merge_memory_blocks(profile_mem, pref_mem, query_mem)
 
+    mcp_status_text = (
+        f"已开放 {len(mcp_tools)} 个 Magpie MCP 工具（可直接调用记忆检索/保存、历史 Agent 会话搜索与读取、联网搜索、图片/音频工具等）"
+        if mcp_tools
+        else ("已在设置中开启，但当前未检测到可用 MCP 工具" if magpie_mcp_on else "当前在设置中处于关闭状态")
+    )
+
     capability_note = (
         "你的运行环境与可读范围说明（回答用户关于你能读到什么或自身能力时，请如实基于以下事实）：\n"
         "1. 你可以读取当前本地对话历史（本地 SQLite 持久化保存）；\n"
         "2. 你可以读取由对话自动提炼并维护的「兴趣 / 目标 / 跟进点」列表；\n"
         f"3. 跨工具共享记忆（Magpie Memory）：{'已开启，下方已自动注入你的个人资料、偏好及相关长期记忆' if magpie_memory_on else '当前在设置中处于关闭状态'}；\n"
-        "4. 你具备后台定时巡检（Heartbeat）能力，可在后台结合轻量联网搜索追踪跟进点并通过 macOS 系统弹窗主动联系用户；\n"
-        "5. 你不能直接扫描用户硬盘里的任意本地文件或未经授权的私人账号/外部软件内部数据。"
+        f"4. Magpie MCP 工具集：{mcp_status_text}；\n"
+        "5. 你具备后台定时巡检（Heartbeat）能力，可在后台结合联网搜索追踪跟进点并通过 macOS 系统弹窗主动联系用户；\n"
+        "6. 你不能直接扫描用户硬盘里未通过工具暴露的任意本地文件或未经授权的私人账号。"
     )
 
     system_parts = [f"你的名字是「{companion_name}」。", capability_note]
@@ -262,6 +349,8 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
             base_url=base_url,
             api_key=api_key,
             user_text=user_text,
+            mcp_tools=mcp_tools,
+            mcp_endpoint=mcp_endpoint,
         )
     )
     _BACKGROUND_TASKS.add(gen_task)
@@ -366,6 +455,27 @@ async def get_models() -> dict[str, Any]:
     api_key = settings.get("magpie_api_key", "")
     models = await magpie_client.list_models(base_url, api_key)
     return {"models": models, "base_url": base_url}
+
+
+@app.get("/api/mcp/tools")
+async def get_mcp_tools() -> dict[str, Any]:
+    settings = db.get_all_settings()
+    base_url = magpie_client.resolve_base_url(settings.get("magpie_base_url", ""))
+    api_key = settings.get("magpie_api_key", "")
+    enabled = settings.get("magpie_mcp_enabled", "true") == "true"
+    endpoint = settings.get("magpie_mcp_endpoint", "/mcp/magpie/hub/antigravity")
+    tools = (
+        await magpie_client.list_mcp_tools(
+            base_url=base_url, api_key=api_key, mcp_endpoint=endpoint
+        )
+        if enabled
+        else []
+    )
+    return {
+        "enabled": enabled,
+        "mcp_url": magpie_client.resolve_mcp_hub_url(base_url, endpoint),
+        "tools": [t["function"]["name"] for t in tools],
+    }
 
 
 @app.post("/api/heartbeat/run")

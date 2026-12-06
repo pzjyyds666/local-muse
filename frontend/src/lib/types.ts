@@ -46,6 +46,8 @@ export interface MuseSettings {
   heartbeat_daily_limit: string;
   notifications_enabled: string;
   magpie_memory_enabled: string;
+  magpie_mcp_enabled: string;
+  magpie_mcp_endpoint: string;
   [key: string]: string;
 }
 

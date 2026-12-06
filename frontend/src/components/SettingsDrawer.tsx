@@ -485,6 +485,41 @@ export default function SettingsDrawer({
                 />
               </button>
             </div>
+
+            <div className="flex items-center justify-between gap-3 border-t border-[#F2EDE4] pt-3.5">
+              <div>
+                <h3 className="text-xs font-medium text-[#24201C]">
+                  Magpie MCP 工具调用
+                </h3>
+                <p className="mt-0.5 text-[11px] text-[#8B8379]">
+                  允许 Muse 主动调用 Magpie 提供的记忆、历史会话与联网搜索等 MCP 工具
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={form.magpie_mcp_enabled === "true"}
+                onClick={() =>
+                  setField(
+                    "magpie_mcp_enabled",
+                    form.magpie_mcp_enabled === "true" ? "false" : "true"
+                  )
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                  form.magpie_mcp_enabled === "true"
+                    ? "bg-[#3D6B59]"
+                    : "bg-[#D6CEC2]"
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition ${
+                    form.magpie_mcp_enabled === "true"
+                      ? "translate-x-5"
+                      : "translate-x-0"
+                  }`}
+                />
+              </button>
+            </div>
           </section>
 
           {/* Footer Save */}

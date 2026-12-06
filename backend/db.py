@@ -29,6 +29,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "heartbeat_daily_limit": "10",
     "notifications_enabled": "true",
     "magpie_memory_enabled": "true",
+    "magpie_mcp_enabled": "true",
+    "magpie_mcp_endpoint": "/mcp/magpie/hub/antigravity",
 }
 
 _VALID_ROLES = {"user", "assistant", "system"}
