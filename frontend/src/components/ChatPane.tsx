@@ -76,9 +76,19 @@ export default function ChatPane({
   const [isClearing, setIsClearing] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const hasInitialScrolledRef = useRef(false);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!hasInitialScrolledRef.current) {
+      if (messages.length > 0 || streamingContent !== null) {
+        messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
+        hasInitialScrolledRef.current = true;
+      }
+      return;
+    }
+    messagesEndRef.current?.scrollIntoView({
+      behavior: streamingContent !== null ? "auto" : "smooth",
+    });
   }, [messages, streamingContent]);
 
   useEffect(() => {
