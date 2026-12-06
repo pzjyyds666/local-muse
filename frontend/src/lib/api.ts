@@ -39,11 +39,26 @@ export async function fetchHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/api/health");
 }
 
-export async function fetchMessages(limit = 100): Promise<Message[]> {
-  const data = await requestJson<{ messages: Message[] }>(
+export interface MessagesWithStatus {
+  messages: Message[];
+  active_stream?: { content: string } | null;
+}
+
+export async function fetchMessagesWithStatus(
+  limit = 100
+): Promise<MessagesWithStatus> {
+  const data = await requestJson<MessagesWithStatus>(
     `/api/messages?limit=${limit}`
   );
-  return data.messages || [];
+  return {
+    messages: data.messages || [],
+    active_stream: data.active_stream ?? null,
+  };
+}
+
+export async function fetchMessages(limit = 100): Promise<Message[]> {
+  const data = await fetchMessagesWithStatus(limit);
+  return data.messages;
 }
 
 export async function clearMessages(): Promise<{ ok: boolean }> {

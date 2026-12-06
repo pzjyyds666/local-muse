@@ -11,7 +11,7 @@ import {
   fetchHealth,
   fetchHeartbeatLogs,
   fetchItems,
-  fetchMessages,
+  fetchMessagesWithStatus,
   fetchModels,
   fetchSettings,
   patchItem,
@@ -56,6 +56,7 @@ export default function HomePage() {
 
   const [streamingContent, setStreamingContent] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isRecoveringStream, setIsRecoveringStream] = useState(false);
   const [isRunningHeartbeat, setIsRunningHeartbeat] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -83,12 +84,17 @@ export default function HomePage() {
 
   const refreshMessagesAndItems = useCallback(async () => {
     try {
-      const [msgs, itemList] = await Promise.all([
-        fetchMessages(200),
+      const [msgData, itemList] = await Promise.all([
+        fetchMessagesWithStatus(200),
         fetchItems(),
       ]);
-      setMessages(msgs);
+      setMessages(msgData.messages);
       setItems(itemList);
+      if (msgData.active_stream) {
+        setStreamingContent(msgData.active_stream.content);
+        setIsStreaming(true);
+        setIsRecoveringStream(true);
+      }
     } catch {
       // silent background refresh failure
     }
@@ -124,7 +130,7 @@ export default function HomePage() {
         await Promise.allSettled([
           fetchHealth(),
           fetchSettings(),
-          fetchMessages(200),
+          fetchMessagesWithStatus(200),
           fetchItems(),
           fetchHeartbeatLogs(20),
           fetchModels(),
@@ -143,7 +149,12 @@ export default function HomePage() {
         }
       }
       if (msgsRes.status === "fulfilled") {
-        setMessages(msgsRes.value);
+        setMessages(msgsRes.value.messages);
+        if (msgsRes.value.active_stream) {
+          setStreamingContent(msgsRes.value.active_stream.content);
+          setIsStreaming(true);
+          setIsRecoveringStream(true);
+        }
       }
       if (itemsRes.status === "fulfilled") {
         setItems(itemsRes.value);
@@ -180,6 +191,39 @@ export default function HomePage() {
       }
     };
   }, [refreshMessagesAndItems]);
+
+  // Poll active background generation after a page refresh until completion
+  useEffect(() => {
+    if (!isRecoveringStream) return;
+    let active = true;
+    const timer = setInterval(async () => {
+      try {
+        const data = await fetchMessagesWithStatus(200);
+        if (!active) return;
+        setMessages(data.messages);
+        if (data.active_stream) {
+          setStreamingContent(data.active_stream.content);
+          setIsStreaming(true);
+        } else {
+          setStreamingContent(null);
+          setIsStreaming(false);
+          setIsRecoveringStream(false);
+          const t = setTimeout(() => {
+            fetchItems()
+              .then(setItems)
+              .catch(() => {});
+          }, 2000);
+          timersRef.current.push(t);
+        }
+      } catch {
+        // ignore transient error
+      }
+    }, 1200);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [isRecoveringStream]);
 
   const handleJumpToMessage = useCallback((messageId: number) => {
     const el = document.getElementById(`msg-${messageId}`);

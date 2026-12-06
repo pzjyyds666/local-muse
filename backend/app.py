@@ -19,6 +19,7 @@ logger = logging.getLogger("local_muse.app")
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _FRONTEND_OUT = _PROJECT_ROOT / "frontend" / "out"
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+_ACTIVE_RUN: dict[str, Any] | None = None
 
 
 @asynccontextmanager
@@ -104,7 +105,60 @@ async def get_health() -> dict[str, Any]:
 
 @app.get("/api/messages")
 async def get_messages(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
-    return {"messages": db.list_messages(limit=limit)}
+    active_stream = None
+    if _ACTIVE_RUN is not None and _ACTIVE_RUN.get("status") == "streaming":
+        active_stream = {"content": "".join(_ACTIVE_RUN["chunks"])}
+    return {
+        "messages": db.list_messages(limit=limit),
+        "active_stream": active_stream,
+    }
+
+
+async def _run_chat_generation(
+    run: dict[str, Any],
+    chat_messages: list[dict[str, str]],
+    chat_model: str,
+    base_url: str,
+    api_key: str,
+    user_text: str,
+) -> None:
+    global _ACTIVE_RUN
+    cond: asyncio.Condition = run["cond"]
+    try:
+        async for delta in magpie_client.stream_chat(
+            messages=chat_messages,
+            model=chat_model,
+            base_url=base_url,
+            api_key=api_key,
+        ):
+            if delta:
+                async with cond:
+                    run["chunks"].append(delta)
+                    cond.notify_all()
+
+        assistant_text = "".join(run["chunks"]).strip()
+        if not assistant_text:
+            async with cond:
+                run["error"] = "模型返回为空，请稍后重试。"
+                run["status"] = "error"
+                cond.notify_all()
+            return
+
+        assistant_msg = db.add_message("assistant", assistant_text, kind="chat")
+        async with cond:
+            run["assistant_message"] = assistant_msg
+            run["status"] = "done"
+            cond.notify_all()
+        _spawn_extraction_task(user_text, assistant_text)
+    except Exception as exc:
+        logger.warning("Chat stream failed: %s", exc)
+        async with cond:
+            run["error"] = str(exc)
+            run["status"] = "error"
+            cond.notify_all()
+    finally:
+        if _ACTIVE_RUN is run:
+            _ACTIVE_RUN = None
 
 
 @app.post("/api/chat")
@@ -171,43 +225,71 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
         if role in ("user", "assistant"):
             chat_messages.append({"role": role, "content": str(msg.get("content") or "")})
 
-    async def event_stream() -> AsyncIterator[str]:
-        yield _sse_event({"type": "user_message", "message": user_msg})
+    global _ACTIVE_RUN
 
-        if not chat_model:
+    if not chat_model:
+        async def error_stream() -> AsyncIterator[str]:
+            yield _sse_event({"type": "user_message", "message": user_msg})
             yield _sse_event(
                 {
                     "type": "error",
                     "error": "未找到可用模型，请检查 Magpie 网关是否启动或在设置中配置模型。",
                 }
             )
-            return
 
-        chunks: list[str] = []
-        try:
-            async for delta in magpie_client.stream_chat(
-                messages=chat_messages,
-                model=chat_model,
-                base_url=base_url,
-                api_key=api_key,
-            ):
-                if delta:
-                    chunks.append(delta)
-                    yield _sse_event({"type": "delta", "content": delta})
+        return StreamingResponse(
+            error_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
-            assistant_text = "".join(chunks).strip()
-            if not assistant_text:
-                yield _sse_event(
-                    {"type": "error", "error": "模型返回为空，请稍后重试。"}
-                )
-                return
+    run: dict[str, Any] = {
+        "chunks": [],
+        "status": "streaming",
+        "assistant_message": None,
+        "error": None,
+        "cond": asyncio.Condition(),
+    }
+    _ACTIVE_RUN = run
+    gen_task = asyncio.create_task(
+        _run_chat_generation(
+            run=run,
+            chat_messages=chat_messages,
+            chat_model=chat_model,
+            base_url=base_url,
+            api_key=api_key,
+            user_text=user_text,
+        )
+    )
+    _BACKGROUND_TASKS.add(gen_task)
+    gen_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
-            assistant_msg = db.add_message("assistant", assistant_text, kind="chat")
-            yield _sse_event({"type": "done", "message": assistant_msg})
-            _spawn_extraction_task(user_text, assistant_text)
-        except Exception as exc:
-            logger.warning("Chat stream failed: %s", exc)
-            yield _sse_event({"type": "error", "error": str(exc)})
+    async def event_stream() -> AsyncIterator[str]:
+        yield _sse_event({"type": "user_message", "message": user_msg})
+        cond: asyncio.Condition = run["cond"]
+        cursor = 0
+        while True:
+            async with cond:
+                while cursor == len(run["chunks"]) and run["status"] == "streaming":
+                    await cond.wait()
+                new_chunks = run["chunks"][cursor:]
+                cursor = len(run["chunks"])
+                status = run["status"]
+                assistant_msg = run["assistant_message"]
+                err_msg = run["error"]
+
+            for chunk in new_chunks:
+                yield _sse_event({"type": "delta", "content": chunk})
+
+            if status == "done" and assistant_msg is not None:
+                yield _sse_event({"type": "done", "message": assistant_msg})
+                break
+            if status == "error":
+                yield _sse_event({"type": "error", "error": err_msg or "对话生成出错"})
+                break
 
     return StreamingResponse(
         event_stream(),
