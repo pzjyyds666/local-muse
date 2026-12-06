@@ -1,0 +1,27 @@
+# Local runtime data & logs
+data/
+logs/
+*.db
+*.sqlite
+*.sqlite3
+*.pid
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Next.js / Node
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+npm-debug.log*
+
+# macOS
+.DS_Store

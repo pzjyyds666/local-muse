@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+:root {
+  --muse-bg: #FAF8F5;
+  --muse-surface: #FFFFFF;
+  --muse-surface-muted: #F4EFE7;
+  --muse-border: #E8E1D6;
+  --muse-ink: #24201C;
+  --muse-ink-secondary: #6A635B;
+  --muse-ink-muted: #9A9288;
+  --muse-accent: #B4533C;
+  --muse-accent-soft: #FDF3F0;
+  --muse-sage: #3D6B59;
+  --muse-sage-soft: #EFF6F3;
+  --muse-amber: #A16207;
+  --muse-amber-soft: #FEF8EA;
+}
+
+html,
+body {
+  background-color: var(--muse-bg);
+  color: var(--muse-ink);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-editorial {
+  font-family: "Songti SC", "Noto Serif SC", Georgia, Cambria, "Times New Roman", serif;
+}
+
+/* Subtle custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #DDD5C9;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #C9BFB0;
+}
