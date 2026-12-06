@@ -292,14 +292,21 @@ export default function ChatPane({
               const isHighlighted = highlightedMessageId === msg.id;
 
               if (isUser) {
+                const timeStr = formatTime(msg.created_at);
                 return (
                   <div
                     key={msg.id}
                     id={`msg-${msg.id}`}
-                    className="flex justify-end"
+                    className="group flex items-end justify-end gap-2"
                   >
+                    {timeStr && (
+                      <span className="pointer-events-none select-none pb-1 text-[11px] text-[#9A9288] opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                        {timeStr}
+                      </span>
+                    )}
                     <div
-                      className={`max-w-[82%] rounded-2xl rounded-br-sm bg-[#292420] px-4 py-3 text-sm leading-relaxed text-[#FAF8F5] shadow-xs transition-shadow duration-300 sm:max-w-[75%] ${
+                      title={timeStr || undefined}
+                      className={`max-w-[82%] rounded-2xl rounded-br-sm bg-[#292420] px-3.5 py-2 text-sm leading-relaxed text-[#FAF8F5] shadow-xs transition-shadow duration-300 sm:max-w-[75%] ${
                         isHighlighted
                           ? "ring-2 ring-[#B4533C]/70 ring-offset-2 ring-offset-[#FAF8F5]"
                           : ""
@@ -308,11 +315,6 @@ export default function ChatPane({
                       <div className="whitespace-pre-wrap break-words">
                         {msg.content}
                       </div>
-                      {msg.created_at && (
-                        <div className="mt-1.5 text-right text-[11px] text-[#BFB6AA]">
-                          {formatTime(msg.created_at)}
-                        </div>
-                      )}
                     </div>
                   </div>
                 );
