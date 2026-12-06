@@ -20,6 +20,7 @@ interface ChatPaneProps {
   messages: Message[];
   streamingContent: string | null;
   isStreaming: boolean;
+  isInitialLoading?: boolean;
   isRunningHeartbeat: boolean;
   highlightedMessageId: number | null;
   leftSidebarCollapsed: boolean;
@@ -60,6 +61,7 @@ export default function ChatPane({
   messages,
   streamingContent,
   isStreaming,
+  isInitialLoading = false,
   isRunningHeartbeat,
   highlightedMessageId,
   leftSidebarCollapsed,
@@ -254,7 +256,11 @@ export default function ChatPane({
       {/* Conversation Stream */}
       <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
         <div className="mx-auto flex max-w-3xl flex-col gap-5">
-          {messages.length === 0 && streamingContent === null ? (
+          {isInitialLoading && messages.length === 0 && streamingContent === null ? (
+            <div className="my-12 flex items-center justify-center text-xs text-[#9A9288]">
+              正在加载对话...
+            </div>
+          ) : messages.length === 0 && streamingContent === null ? (
             <div className="my-8 rounded-2xl border border-[#E8E1D6] bg-white p-6 shadow-2xs sm:p-8">
               <p className="text-xs font-medium tracking-wider text-[#B4533C] uppercase">
                 Local Muse

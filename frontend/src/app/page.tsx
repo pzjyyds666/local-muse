@@ -64,6 +64,7 @@ export default function HomePage() {
 
   const [streamingContent, setStreamingContent] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isRecoveringStream, setIsRecoveringStream] = useState(false);
   const [isRunningHeartbeat, setIsRunningHeartbeat] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -140,71 +141,77 @@ export default function HomePage() {
     return list;
   }, []);
 
-  // Initial bootstrap load
+  // Initial bootstrap load (each request updates state immediately without blocking)
   useEffect(() => {
     let active = true;
-    const loadAll = async () => {
-      const [
-        healthRes,
-        settingsRes,
-        msgsRes,
-        itemsRes,
-        logsRes,
-        modelsRes,
-        memoriesRes,
-      ] = await Promise.allSettled([
-        fetchHealth(),
-        fetchSettings(),
-        fetchMessagesWithStatus(200),
-        fetchItems(),
-        fetchHeartbeatLogs(20),
-        fetchModels(),
-        fetchMemories(),
-      ]);
 
-      if (!active) return;
-
-      if (healthRes.status === "fulfilled") {
-        setResolvedMagpieUrl(healthRes.value.magpie_url || "");
-        setTodayCount(healthRes.value.today_heartbeats ?? 0);
-      }
-      if (settingsRes.status === "fulfilled") {
-        setSettings((prev) => ({ ...prev, ...settingsRes.value.settings }));
-        if (settingsRes.value.resolved_magpie_url) {
-          setResolvedMagpieUrl(settingsRes.value.resolved_magpie_url);
-        }
-      }
-      if (msgsRes.status === "fulfilled") {
-        setMessages(msgsRes.value.messages);
-        if (msgsRes.value.active_stream) {
-          setStreamingContent(msgsRes.value.active_stream.content);
+    fetchMessagesWithStatus(200)
+      .then((data) => {
+        if (!active) return;
+        setMessages(data.messages);
+        if (data.active_stream) {
+          setStreamingContent(data.active_stream.content);
           setIsStreaming(true);
           setIsRecoveringStream(true);
         }
-      }
-      if (itemsRes.status === "fulfilled") {
-        setItems(itemsRes.value);
-      }
-      if (logsRes.status === "fulfilled") {
-        setLogs(logsRes.value.logs || []);
-        setTodayCount(logsRes.value.today_count ?? 0);
-        setDailyLimit(logsRes.value.daily_limit ?? 10);
-      }
-      if (modelsRes.status === "fulfilled") {
-        const list = modelsRes.value.models || [];
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setIsInitialLoading(false);
+      });
+
+    fetchItems()
+      .then((list) => {
+        if (active) setItems(list);
+      })
+      .catch(() => {});
+
+    fetchSettings()
+      .then((res) => {
+        if (!active) return;
+        setSettings((prev) => ({ ...prev, ...res.settings }));
+        if (res.resolved_magpie_url) {
+          setResolvedMagpieUrl(res.resolved_magpie_url);
+        }
+      })
+      .catch(() => {});
+
+    fetchHealth()
+      .then((res) => {
+        if (!active) return;
+        setResolvedMagpieUrl(res.magpie_url || "");
+        setTodayCount(res.today_heartbeats ?? 0);
+      })
+      .catch(() => {});
+
+    fetchHeartbeatLogs(20)
+      .then((res) => {
+        if (!active) return;
+        setLogs(res.logs || []);
+        setTodayCount(res.today_count ?? 0);
+        setDailyLimit(res.daily_limit ?? 10);
+      })
+      .catch(() => {});
+
+    fetchModels()
+      .then((res) => {
+        if (!active) return;
+        const list = res.models || [];
         setModels(list);
         setGatewayOnline(list.length > 0);
-        if (modelsRes.value.base_url) {
-          setResolvedMagpieUrl(modelsRes.value.base_url);
+        if (res.base_url) {
+          setResolvedMagpieUrl(res.base_url);
         }
-      }
-      if (memoriesRes.status === "fulfilled") {
-        setMuseMemories(memoriesRes.value.muse_memories || []);
-        setGlobalMemories(memoriesRes.value.global_memories || []);
-      }
-    };
+      })
+      .catch(() => {});
 
-    loadAll();
+    fetchMemories()
+      .then((res) => {
+        if (!active) return;
+        setMuseMemories(res.muse_memories || []);
+        setGlobalMemories(res.global_memories || []);
+      })
+      .catch(() => {});
 
     // Poll messages and items every 30s so background heartbeat messages show up live
     const intervalId = setInterval(() => {
@@ -440,6 +447,7 @@ export default function HomePage() {
         messages={messages}
         streamingContent={streamingContent}
         isStreaming={isStreaming}
+        isInitialLoading={isInitialLoading}
         isRunningHeartbeat={isRunningHeartbeat}
         highlightedMessageId={highlightedMessageId}
         leftSidebarCollapsed={leftSidebarCollapsed}
