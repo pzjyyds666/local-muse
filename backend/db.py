@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -97,6 +98,7 @@ def init_db() -> None:
                 content TEXT NOT NULL,
                 kind TEXT DEFAULT 'chat' CHECK (kind IN ('chat', 'proactive')),
                 archived INTEGER NOT NULL DEFAULT 0,
+                attachments TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL
             );
 
@@ -135,6 +137,10 @@ def init_db() -> None:
         if "archived" not in cols:
             conn.execute(
                 "ALTER TABLE messages ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
+            )
+        if "attachments" not in cols:
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'"
             )
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -175,26 +181,44 @@ def update_settings(patch: dict) -> dict[str, str]:
     return get_all_settings()
 
 
-def add_message(role: str, content: str, kind: str = "chat") -> dict:
+def _row_to_message(row: sqlite3.Row) -> dict:
+    """Return a message row with attachments decoded from JSON."""
+    data = dict(row)
+    raw = data.get("attachments")
+    try:
+        attachments = json.loads(raw) if raw else []
+    except (TypeError, json.JSONDecodeError):
+        attachments = []
+    data["attachments"] = attachments if isinstance(attachments, list) else []
+    return data
+
+
+def add_message(
+    role: str,
+    content: str,
+    kind: str = "chat",
+    attachments: list[dict] | None = None,
+) -> dict:
     """Insert a message and return its record."""
     if role not in _VALID_ROLES:
         raise ValueError(f"Invalid role: {role}")
     if kind not in _VALID_KINDS:
         raise ValueError(f"Invalid kind: {kind}")
     now = _now_iso()
+    attachments_json = json.dumps(attachments or [], ensure_ascii=False)
     with _get_connection() as conn:
         cur = conn.execute(
             """
-            INSERT INTO messages (role, content, kind, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO messages (role, content, kind, attachments, created_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (role, content, kind, now),
+            (role, content, kind, attachments_json, now),
         )
         row = conn.execute(
             "SELECT * FROM messages WHERE id = ?",
             (cur.lastrowid,),
         ).fetchone()
-        return dict(row)
+        return _row_to_message(row)
 
 
 def list_messages(limit: int = 100, include_archived: bool = False) -> list[dict]:
@@ -210,13 +234,31 @@ def list_messages(limit: int = 100, include_archived: bool = False) -> list[dict
             """,
             (safe_limit,),
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [_row_to_message(row) for row in rows]
 
 
-def clear_messages() -> None:
-    """Archive current messages instead of deleting them, starting a fresh screen."""
+def clear_messages() -> str:
+    """Clear the chat screen only: keep every message as history and return the cut-off time."""
+    cleared_at = _now_iso()
     with _get_connection() as conn:
-        conn.execute("UPDATE messages SET archived = 1 WHERE archived = 0")
+        conn.execute(
+            """
+            INSERT INTO settings (key, value)
+            VALUES ('screen_cleared_at', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (cleared_at,),
+        )
+    return cleared_at
+
+
+def get_screen_cleared_at() -> str:
+    """Return the moment the chat screen was last cleared, or '' if never."""
+    with _get_connection() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'screen_cleared_at'"
+        ).fetchone()
+    return str(row["value"]) if row is not None else ""
 
 
 def list_items(item_type: str | None = None, status: str | None = None) -> list[dict]:

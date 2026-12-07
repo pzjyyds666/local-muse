@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,8 +19,30 @@ logger = logging.getLogger("local_muse.app")
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _FRONTEND_OUT = _PROJECT_ROOT / "frontend" / "out"
+_UPLOAD_DIR = _PROJECT_ROOT / "data" / "uploads"
+_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+_TEXT_FILE_SUFFIXES = {
+    ".txt",
+    ".md",
+    ".markdown",
+    ".json",
+    ".csv",
+    ".tsv",
+    ".yaml",
+    ".yml",
+    ".py",
+    ".js",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".html",
+    ".css",
+    ".sh",
+    ".sql",
+    ".log",
+}
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
-_ACTIVE_RUN: dict[str, Any] | None = None
+_ACTIVE_RUNS: dict[str, dict[str, Any]] = {}
 
 
 @asynccontextmanager
@@ -79,6 +102,28 @@ def _merge_memory_blocks(*blocks: str) -> str:
     return "\n".join(lines)
 
 
+def _attachment_model_context(attachments: list[dict[str, Any]]) -> str:
+    """Describe uploaded attachments for the model, inlining text files it can read."""
+    if not attachments:
+        return ""
+    blocks: list[str] = ["用户随消息上传了以下附件："]
+    for att in attachments:
+        name = str(att.get("name") or "附件")
+        mime = str(att.get("mime") or "")
+        url = str(att.get("url") or "")
+        blocks.append(f"- {name} ({mime or '未知类型'}) {url}")
+        if mime.startswith("text/") or Path(name).suffix.lower() in _TEXT_FILE_SUFFIXES:
+            path = _UPLOAD_DIR / Path(url).name
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")[:8000]
+            except OSError:
+                continue
+            blocks.append(
+                f"--- {name} 内容（最多 8000 字符）---\n{text}\n--- 结束 ---"
+            )
+    return "\n".join(blocks)
+
+
 def _format_items_context(items: list[dict[str, Any]]) -> str:
     active = [it for it in items if it.get("status") == "active"]
     if not active:
@@ -105,12 +150,16 @@ async def get_health() -> dict[str, Any]:
 
 @app.get("/api/messages")
 async def get_messages(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
-    active_stream = None
-    if _ACTIVE_RUN is not None and _ACTIVE_RUN.get("status") == "streaming":
-        active_stream = {"content": "".join(_ACTIVE_RUN["chunks"])}
+    active_streams = [
+        {"run_id": rid, "content": "".join(r["chunks"])}
+        for rid, r in _ACTIVE_RUNS.items()
+        if r.get("status") == "streaming"
+    ]
     return {
         "messages": db.list_messages(limit=limit),
-        "active_stream": active_stream,
+        "active_streams": active_streams,
+        "active_stream": active_streams[0] if active_streams else None,
+        "screen_cleared_at": db.get_screen_cleared_at(),
     }
 
 
@@ -124,8 +173,8 @@ async def _run_chat_generation(
     mcp_tools: list[dict[str, Any]] | None = None,
     mcp_endpoint: str = "",
 ) -> None:
-    global _ACTIVE_RUN
     cond: asyncio.Condition = run["cond"]
+    run_id = str(run.get("run_id") or "")
     try:
         working_messages: list[dict[str, Any]] = list(chat_messages)
         use_stream_fallback = True
@@ -188,6 +237,8 @@ async def _run_chat_generation(
                         *(_exec_tc(tc) for tc in tool_calls)
                     )
                     working_messages.extend(tool_results)
+            except asyncio.CancelledError:
+                raise
             except Exception as tool_exc:
                 logger.info(
                     "Tool-calling loop skipped/fallback to stream_chat: %s",
@@ -221,6 +272,15 @@ async def _run_chat_generation(
             run["status"] = "done"
             cond.notify_all()
         _spawn_extraction_task(user_text, assistant_text)
+    except asyncio.CancelledError:
+        partial_text = "".join(run["chunks"]).strip()
+        assistant_msg = None
+        if partial_text:
+            assistant_msg = db.add_message("assistant", partial_text, kind="chat")
+        async with cond:
+            run["assistant_message"] = assistant_msg
+            run["status"] = "interrupted"
+            cond.notify_all()
     except Exception as exc:
         logger.warning("Chat stream failed: %s", exc)
         async with cond:
@@ -228,18 +288,47 @@ async def _run_chat_generation(
             run["status"] = "error"
             cond.notify_all()
     finally:
-        if _ACTIVE_RUN is run:
-            _ACTIVE_RUN = None
+        if run_id and _ACTIVE_RUNS.get(run_id) is run:
+            _ACTIVE_RUNS.pop(run_id, None)
 
 
 @app.post("/api/chat")
 async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
     raw_message = payload.get("message")
-    if not isinstance(raw_message, str) or not raw_message.strip():
-        raise HTTPException(status_code=400, detail="message must be a non-empty string")
-    user_text = raw_message.strip()
+    message_text = raw_message.strip() if isinstance(raw_message, str) else ""
 
-    user_msg = db.add_message("user", user_text, kind="chat")
+    raw_attachments = payload.get("attachments")
+    attachments: list[dict[str, Any]] = []
+    if isinstance(raw_attachments, list):
+        for item in raw_attachments[:10]:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url.startswith("/uploads/"):
+                continue
+            name = str(item.get("name") or "").strip() or Path(url).name
+            try:
+                size = int(item.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            attachments.append(
+                {
+                    "url": url,
+                    "name": name[:200],
+                    "mime": str(item.get("mime") or ""),
+                    "size": size,
+                }
+            )
+
+    if not message_text and not attachments:
+        raise HTTPException(
+            status_code=400, detail="message must be a non-empty string"
+        )
+    user_text = message_text or "（发送了附件）"
+
+    user_msg = db.add_message(
+        "user", user_text, kind="chat", attachments=attachments
+    )
     settings = db.get_all_settings()
     base_url = magpie_client.resolve_base_url(settings.get("magpie_base_url", ""))
     api_key = settings.get("magpie_api_key", "")
@@ -343,16 +432,28 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
     if memory_context:
         system_parts.append(f"来自用户 Magpie 全局记忆：\n{memory_context}")
 
-    recent_history = db.list_messages(limit=24)
+    # 新对话上下文从上次「清屏」时刻算起；更早的发言仍保留在数据库和发言记录里。
+    cleared_at = db.get_screen_cleared_at()
+    recent_history = db.list_messages(limit=200)
+    if cleared_at:
+        recent_history = [
+            msg
+            for msg in recent_history
+            if str(msg.get("created_at") or "") >= cleared_at
+        ]
+    recent_history = recent_history[-24:]
+
+    attachment_context = _attachment_model_context(attachments)
     chat_messages: list[dict[str, str]] = [
         {"role": "system", "content": "\n\n".join(system_parts)}
     ]
     for msg in recent_history:
         role = str(msg.get("role") or "")
         if role in ("user", "assistant"):
-            chat_messages.append({"role": role, "content": str(msg.get("content") or "")})
-
-    global _ACTIVE_RUN
+            content = str(msg.get("content") or "")
+            if msg.get("id") == user_msg.get("id") and attachment_context:
+                content = f"{content}\n\n{attachment_context}"
+            chat_messages.append({"role": role, "content": content})
 
     if not chat_model:
         async def error_stream() -> AsyncIterator[str]:
@@ -373,14 +474,16 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
             },
         )
 
+    run_id = uuid.uuid4().hex[:12]
     run: dict[str, Any] = {
+        "run_id": run_id,
         "chunks": [],
         "status": "streaming",
         "assistant_message": None,
         "error": None,
         "cond": asyncio.Condition(),
     }
-    _ACTIVE_RUN = run
+    _ACTIVE_RUNS[run_id] = run
     gen_task = asyncio.create_task(
         _run_chat_generation(
             run=run,
@@ -393,11 +496,12 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
             mcp_endpoint=mcp_endpoint,
         )
     )
+    run["task"] = gen_task
     _BACKGROUND_TASKS.add(gen_task)
     gen_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     async def event_stream() -> AsyncIterator[str]:
-        yield _sse_event({"type": "user_message", "message": user_msg})
+        yield _sse_event({"type": "user_message", "run_id": run_id, "message": user_msg})
         cond: asyncio.Condition = run["cond"]
         cursor = 0
         while True:
@@ -411,13 +515,28 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
                 err_msg = run["error"]
 
             for chunk in new_chunks:
-                yield _sse_event({"type": "delta", "content": chunk})
+                yield _sse_event({"type": "delta", "run_id": run_id, "content": chunk})
 
             if status == "done" and assistant_msg is not None:
-                yield _sse_event({"type": "done", "message": assistant_msg})
+                yield _sse_event({"type": "done", "run_id": run_id, "message": assistant_msg})
+                break
+            if status == "interrupted":
+                yield _sse_event(
+                    {
+                        "type": "interrupted",
+                        "run_id": run_id,
+                        "message": assistant_msg,
+                    }
+                )
                 break
             if status == "error":
-                yield _sse_event({"type": "error", "error": err_msg or "对话生成出错"})
+                yield _sse_event(
+                    {
+                        "type": "error",
+                        "run_id": run_id,
+                        "error": err_msg or "对话生成出错",
+                    }
+                )
                 break
 
     return StreamingResponse(
@@ -430,10 +549,67 @@ async def post_chat(payload: dict[str, Any] = Body(...)) -> StreamingResponse:
     )
 
 
+@app.post("/api/chat/interrupt")
+async def post_chat_interrupt(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    target_id = str(payload.get("run_id") or "").strip() if isinstance(payload, dict) else ""
+    interrupted_ids: list[str] = []
+    for rid, run in list(_ACTIVE_RUNS.items()):
+        if target_id and rid != target_id:
+            continue
+        if run.get("status") != "streaming":
+            continue
+        task = run.get("task")
+        if isinstance(task, asyncio.Task) and not task.done():
+            task.cancel()
+            interrupted_ids.append(rid)
+    return {"ok": True, "interrupted_run_ids": interrupted_ids}
+
+
 @app.delete("/api/messages")
 async def delete_messages() -> dict[str, Any]:
-    db.clear_messages()
-    return {"ok": True}
+    """Clear the chat screen only; the utterance history stays in the database."""
+    cleared_at = db.clear_messages()
+    return {"ok": True, "screen_cleared_at": cleared_at}
+
+
+@app.post("/api/uploads")
+async def post_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    original = Path(file.filename or "file").name or "file"
+    stored_name = f"{uuid.uuid4().hex}{Path(original).suffix[:20]}"
+    target = _UPLOAD_DIR / stored_name
+    _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+    size = 0
+    try:
+        with target.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > _MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413, detail="单个文件不能超过 25MB"
+                    )
+                out.write(chunk)
+    except HTTPException:
+        target.unlink(missing_ok=True)
+        raise
+    except OSError as exc:
+        target.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=500, detail=f"保存文件失败: {exc}"
+        ) from exc
+
+    return {
+        "attachment": {
+            "id": stored_name,
+            "name": original,
+            "url": f"/uploads/{stored_name}",
+            "mime": file.content_type or "application/octet-stream",
+            "size": size,
+        }
+    }
 
 
 @app.get("/api/items")
@@ -633,6 +809,13 @@ async def post_notify_test() -> dict[str, Any]:
     )
     return {"ok": ok}
 
+
+_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+app.mount(
+    "/uploads",
+    StaticFiles(directory=str(_UPLOAD_DIR)),
+    name="uploads",
+)
 
 if (_FRONTEND_OUT / "index.html").is_file():
     app.mount(

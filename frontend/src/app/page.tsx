@@ -16,6 +16,7 @@ import {
   fetchModels,
   fetchSettings,
   forgetMemory,
+  interruptChat,
   patchItem,
   promoteMemory,
   runHeartbeat,
@@ -24,6 +25,8 @@ import {
   streamChat,
 } from "@/lib/api";
 import type {
+  ActiveStream,
+  Attachment,
   HeartbeatLog,
   ItemStatus,
   MagpieMemoryEntry,
@@ -50,6 +53,7 @@ const DEFAULT_SETTINGS: MuseSettings = {
 
 export default function HomePage() {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [screenClearedAt, setScreenClearedAt] = useState("");
   const [items, setItems] = useState<MuseItem[]>([]);
   const [logs, setLogs] = useState<HeartbeatLog[]>([]);
   const [museMemories, setMuseMemories] = useState<MagpieMemoryEntry[]>([]);
@@ -62,8 +66,7 @@ export default function HomePage() {
   const [models, setModels] = useState<string[]>([]);
   const [gatewayOnline, setGatewayOnline] = useState(false);
 
-  const [streamingContent, setStreamingContent] = useState<string | null>(null);
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [activeStreams, setActiveStreams] = useState<ActiveStream[]>([]);
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isRecoveringStream, setIsRecoveringStream] = useState(false);
   const [isRunningHeartbeat, setIsRunningHeartbeat] = useState(false);
@@ -98,10 +101,10 @@ export default function HomePage() {
         fetchItems(),
       ]);
       setMessages(msgData.messages);
+      setScreenClearedAt(msgData.screen_cleared_at || "");
       setItems(itemList);
-      if (msgData.active_stream) {
-        setStreamingContent(msgData.active_stream.content);
-        setIsStreaming(true);
+      if (msgData.active_streams && msgData.active_streams.length > 0) {
+        setActiveStreams(msgData.active_streams);
         setIsRecoveringStream(true);
       }
     } catch {
@@ -149,9 +152,9 @@ export default function HomePage() {
       .then((data) => {
         if (!active) return;
         setMessages(data.messages);
-        if (data.active_stream) {
-          setStreamingContent(data.active_stream.content);
-          setIsStreaming(true);
+        setScreenClearedAt(data.screen_cleared_at || "");
+        if (data.active_streams && data.active_streams.length > 0) {
+          setActiveStreams(data.active_streams);
           setIsRecoveringStream(true);
         }
       })
@@ -238,12 +241,11 @@ export default function HomePage() {
         const data = await fetchMessagesWithStatus(200);
         if (!active) return;
         setMessages(data.messages);
-        if (data.active_stream) {
-          setStreamingContent(data.active_stream.content);
-          setIsStreaming(true);
+        setScreenClearedAt(data.screen_cleared_at || "");
+        if (data.active_streams && data.active_streams.length > 0) {
+          setActiveStreams(data.active_streams);
         } else {
-          setStreamingContent(null);
-          setIsStreaming(false);
+          setActiveStreams([]);
           setIsRecoveringStream(false);
           const t = setTimeout(() => {
             fetchItems()
@@ -276,17 +278,20 @@ export default function HomePage() {
     }, 2200);
   }, []);
 
-  const handleSendMessage = async (text: string) => {
-    if (isStreaming) return;
-    setIsStreaming(true);
-    setStreamingContent("");
+  const handleSendMessage = async (
+    text: string,
+    attachments: Attachment[] = []
+  ) => {
+    let streamId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setActiveStreams((prev) => [...prev, { run_id: streamId, content: "" }]);
 
-    const optimisticId = -Date.now();
+    const optimisticId = -Date.now() - Math.floor(Math.random() * 1000);
     const optimisticMsg: Message = {
       id: optimisticId,
       role: "user",
       content: text,
       kind: "chat",
+      attachments,
       created_at: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, optimisticMsg]);
@@ -295,35 +300,59 @@ export default function HomePage() {
     let streamError: string | null = null;
 
     try {
-      await streamChat(text, (event) => {
-        if (event.type === "user_message") {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === optimisticId ? event.message : m))
-          );
-        } else if (event.type === "delta") {
-          accumulated += event.content;
-          setStreamingContent(accumulated);
-        } else if (event.type === "done") {
-          setStreamingContent(null);
-          setMessages((prev) => [...prev, event.message]);
+      await streamChat(
+        text,
+        (event) => {
+          if (event.type === "user_message") {
+            if (event.run_id) {
+              const oldId = streamId;
+              streamId = event.run_id;
+              setActiveStreams((prev) =>
+                prev.map((s) =>
+                  s.run_id === oldId ? { ...s, run_id: streamId } : s
+                )
+              );
+            }
+            setMessages((prev) =>
+              prev.map((m) => (m.id === optimisticId ? event.message : m))
+            );
+          } else if (event.type === "delta") {
+            accumulated += event.content;
+            const targetId = event.run_id || streamId;
+            setActiveStreams((prev) =>
+              prev.map((s) =>
+                s.run_id === targetId ? { ...s, content: accumulated } : s
+              )
+            );
+          } else if (event.type === "done" || event.type === "interrupted") {
+            const targetId = event.run_id || streamId;
+            setActiveStreams((prev) => prev.filter((s) => s.run_id !== targetId));
+            if (event.message) {
+              setMessages((prev) => [...prev, event.message!]);
+            }
+            if (event.type === "interrupted") {
+              showToast("已停止生成");
+            }
 
-          // Schedule silent refreshes of /api/items at 2.5s and 5s
-          const t1 = setTimeout(() => {
-            fetchItems()
-              .then(setItems)
-              .catch(() => {});
-          }, 2500);
-          const t2 = setTimeout(() => {
-            fetchItems()
-              .then(setItems)
-              .catch(() => {});
-            refreshMemories();
-          }, 5000);
-          timersRef.current.push(t1, t2);
-        } else if (event.type === "error") {
-          streamError = event.error || "对话生成出错";
-        }
-      });
+            // Schedule silent refreshes of /api/items at 2.5s and 5s
+            const t1 = setTimeout(() => {
+              fetchItems()
+                .then(setItems)
+                .catch(() => {});
+            }, 2500);
+            const t2 = setTimeout(() => {
+              fetchItems()
+                .then(setItems)
+                .catch(() => {});
+              refreshMemories();
+            }, 5000);
+            timersRef.current.push(t1, t2);
+          } else if (event.type === "error") {
+            streamError = event.error || "对话生成出错";
+          }
+        },
+        { attachments }
+      );
 
       if (streamError) {
         showToast(streamError, "error");
@@ -334,18 +363,31 @@ export default function HomePage() {
         "error"
       );
     } finally {
-      setStreamingContent(null);
-      setIsStreaming(false);
+      setActiveStreams((prev) => prev.filter((s) => s.run_id !== streamId));
+    }
+  };
+
+  const handleInterrupt = async (runId?: string) => {
+    try {
+      const targetId = runId && !runId.startsWith("local-") ? runId : undefined;
+      await interruptChat(targetId);
+      if (targetId) {
+        setActiveStreams((prev) => prev.filter((s) => s.run_id !== targetId));
+      } else {
+        setActiveStreams([]);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "打断请求失败", "error");
     }
   };
 
   const handleClearMessages = async () => {
     try {
-      await clearMessages();
-      setMessages([]);
-      showToast("已归档旧对话，开始新对话");
+      const res = await clearMessages();
+      setScreenClearedAt(res.screen_cleared_at || new Date().toISOString());
+      showToast("已清屏，发言记录仍保留在左侧");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "新开对话失败", "error");
+      showToast(err instanceof Error ? err.message : "清屏失败", "error");
     }
   };
 
@@ -445,19 +487,21 @@ export default function HomePage() {
         modelsCount={models.length}
         gatewayOnline={gatewayOnline}
         messages={messages}
-        streamingContent={streamingContent}
-        isStreaming={isStreaming}
+        screenClearedAt={screenClearedAt}
+        activeStreams={activeStreams}
         isInitialLoading={isInitialLoading}
         isRunningHeartbeat={isRunningHeartbeat}
         highlightedMessageId={highlightedMessageId}
         leftSidebarCollapsed={leftSidebarCollapsed}
         onSendMessage={handleSendMessage}
+        onInterrupt={handleInterrupt}
         onClearMessages={handleClearMessages}
         onRunHeartbeat={handleRunHeartbeat}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
         onToggleLeftSidebar={() => setLeftSidebarCollapsed((prev) => !prev)}
         onOpenMobileLeftSidebar={() => setMobileLeftSidebarOpen(true)}
+        onShowToast={showToast}
       />
 
       <Sidebar

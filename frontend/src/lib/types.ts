@@ -1,11 +1,20 @@
 export type MessageRole = "user" | "assistant" | "system";
 export type MessageKind = "chat" | "proactive";
 
+export interface Attachment {
+  id?: string;
+  name: string;
+  url: string;
+  mime: string;
+  size: number;
+}
+
 export interface Message {
   id: number;
   role: MessageRole;
   content: string;
   kind: MessageKind;
+  attachments?: Attachment[];
   created_at: string;
 }
 
@@ -94,8 +103,14 @@ export interface MemoriesResponse {
   global_memories: MagpieMemoryEntry[];
 }
 
+export interface ActiveStream {
+  run_id: string;
+  content: string;
+}
+
 export type ChatStreamEvent =
-  | { type: "user_message"; message: Message }
-  | { type: "delta"; content: string }
-  | { type: "done"; message: Message }
-  | { type: "error"; error: string };
+  | { type: "user_message"; run_id?: string; message: Message }
+  | { type: "delta"; run_id?: string; content: string }
+  | { type: "done"; run_id?: string; message: Message }
+  | { type: "interrupted"; run_id?: string; message: Message | null }
+  | { type: "error"; run_id?: string; error: string };

@@ -1,4 +1,6 @@
 import type {
+  ActiveStream,
+  Attachment,
   ChatStreamEvent,
   HealthResponse,
   HeartbeatLogsResponse,
@@ -43,7 +45,9 @@ export async function fetchHealth(): Promise<HealthResponse> {
 
 export interface MessagesWithStatus {
   messages: Message[];
-  active_stream?: { content: string } | null;
+  active_streams?: ActiveStream[];
+  active_stream?: { run_id?: string; content: string } | null;
+  screen_cleared_at?: string;
 }
 
 export async function fetchMessagesWithStatus(
@@ -52,10 +56,29 @@ export async function fetchMessagesWithStatus(
   const data = await requestJson<MessagesWithStatus>(
     `/api/messages?limit=${limit}`
   );
+  const activeStreams = Array.isArray(data.active_streams)
+    ? data.active_streams
+    : data.active_stream
+      ? [{ run_id: data.active_stream.run_id || "recovered", content: data.active_stream.content }]
+      : [];
   return {
     messages: data.messages || [],
+    active_streams: activeStreams,
     active_stream: data.active_stream ?? null,
+    screen_cleared_at: data.screen_cleared_at || "",
   };
+}
+
+export async function interruptChat(
+  runId?: string
+): Promise<{ ok: boolean; interrupted_run_ids: string[] }> {
+  return requestJson<{ ok: boolean; interrupted_run_ids: string[] }>(
+    "/api/chat/interrupt",
+    {
+      method: "POST",
+      body: JSON.stringify(runId ? { run_id: runId } : {}),
+    }
+  );
 }
 
 export async function fetchMessages(limit = 100): Promise<Message[]> {
@@ -63,8 +86,35 @@ export async function fetchMessages(limit = 100): Promise<Message[]> {
   return data.messages;
 }
 
-export async function clearMessages(): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>("/api/messages", { method: "DELETE" });
+export async function clearMessages(): Promise<{
+  ok: boolean;
+  screen_cleared_at: string;
+}> {
+  return requestJson<{ ok: boolean; screen_cleared_at: string }>(
+    "/api/messages",
+    { method: "DELETE" }
+  );
+}
+
+export async function uploadFile(file: File): Promise<Attachment> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${API_BASE}/api/uploads`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    let detail = `上传失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.detail) detail = String(data.detail);
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(detail);
+  }
+  const data = (await res.json()) as { attachment: Attachment };
+  return data.attachment;
 }
 
 export async function fetchItems(): Promise<MuseItem[]> {
@@ -156,13 +206,16 @@ export async function forgetMemory(
 export async function streamChat(
   message: string,
   onEvent: (event: ChatStreamEvent) => void,
-  signal?: AbortSignal
+  options?: { attachments?: Attachment[]; signal?: AbortSignal }
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message }),
-    signal,
+    body: JSON.stringify({
+      message,
+      attachments: options?.attachments || [],
+    }),
+    signal: options?.signal,
   });
 
   if (!res.ok) {

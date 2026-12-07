@@ -16,7 +16,12 @@ import httpx
 
 DEFAULT_MAGPIE_URL = "http://127.0.0.1:3425/v1"
 MAGPIE_BIN = "/Applications/magpie.app/Contents/MacOS/magpie"
-MUSE_MEMORY_PROJECT = "local-muse-companion"
+# Magpie Memory 的 project 必须是真实存在的文件夹路径；local_muse 即 Muse 私有记忆的项目目录。
+_DEFAULT_MUSE_MEMORY_PROJECT = "/Users/pengdawei/codes/local_muse"
+MUSE_MEMORY_PROJECT = (
+    os.environ.get("LOCAL_MUSE_MEMORY_PROJECT", "").strip()
+    or _DEFAULT_MUSE_MEMORY_PROJECT
+)
 MUSE_MEMORY_TAG = "muse-only"
 _CLI_TIMEOUT_SECONDS = 5.0
 
